@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+Original files backup/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.m4v
