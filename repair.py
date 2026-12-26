@@ -65,6 +65,7 @@ class PatchRepair:
         self.fit = (np.linalg.pinv(self.sample_basis)
                     if np.count_nonzero(self.samples) >= 48 else None)
         self.history = deque(maxlen=2)
+        self.previous_result = None
 
     def smooth_fill(self, pixels):
         if self.fit is None or self.touches_edge:
@@ -106,6 +107,16 @@ class PatchRepair:
         result = spatial.astype(np.float32)
         if self.ring.any() and self.history:
             self.add_motion_details(result, rgb, gray)
+            previous, _ = self.history[-1]
+            delta = rgb[self.ring].astype(np.float32) - previous[self.ring].astype(np.float32)
+            shift = np.median(delta, axis=0)
+            variation = np.percentile(np.abs(delta - shift), 90)
+            if self.previous_result is not None and variation < 3 and np.max(np.abs(shift)) < 20:
+                # Keep gradual illumination changes while damping small repair-only fluctuations.
+                previous_adjusted = self.previous_result + shift
+                weight = 0.5 * (1 - variation / 3)
+                result[self.opaque] = (1 - weight) * result[self.opaque] + weight * previous_adjusted[self.opaque]
+        self.previous_result = result.copy()
         self.history.append((rgb, gray))
         colors = np.clip(result + 0.5, 0, 255).astype(np.uint8)
         colors[~self.opaque] = 0
@@ -138,7 +149,108 @@ class PatchRepair:
             result += weight[:, :, None] * (warped + shift - result)
 
 
-def write_patch(stream, target, rect, area, cancelled, progress):
+def frame_pixels(frame):
+    return np.stack([np.frombuffer(p, np.uint8).reshape(frame.height, p.line_size)[:, :frame.width]
+                     for p in frame.planes], axis=2)
+
+
+class SparkleProfile:
+    """Estimate the opacity of a fixed white sparkle on a smooth background."""
+    def __init__(self, opacity, support, geometry):
+        self.support = support
+        self.geometry = geometry
+        # Chroma has lower spatial resolution in most source videos.
+        chroma = cv2.GaussianBlur(opacity, (5, 5), 1)
+        self.opacity = np.stack((opacity, chroma, chroma), axis=2)
+        self.white = np.array([235, 128, 128], np.float32)
+
+    def apply(self, pixels):
+        restored = (pixels - self.white * self.opacity) / (1 - self.opacity)
+        # Video compression can leave a fine outline after reversing the blend.
+        # On flat backgrounds use the clean surround to suppress that outline.
+        # Keep local edges when the recovered image disagrees with the fit.
+        smooth = self.geometry.smooth_fill(pixels)
+        if smooth is not None:
+            difference = np.max(np.abs(restored - smooth), axis=2)
+            agreement = np.clip((20 - cv2.GaussianBlur(difference, (7, 7), 0)) / 12, 0, 1)
+            restored += (smooth - restored) * agreement[:, :, None]
+        output = np.zeros((*pixels.shape[:2], 4), np.uint8)
+        output[self.support, :3] = np.clip(np.rint(restored[self.support]), 0, 255)
+        output[self.support, 3] = 255
+        return output
+
+
+def sparkle_candidate(pixels, geometry):
+    background = geometry.smooth_fill(pixels)
+    if background is None:
+        return None
+    background = background.astype(np.float32)
+    direction = np.array([235, 128, 128], np.float32) - background
+    strength = np.sum(direction * direction, axis=2)
+    if np.median(strength[geometry.hole]) < 45**2:
+        return None
+    opacity = np.sum((pixels - background) * direction, axis=2) / np.maximum(strength, 1)
+    binary = (geometry.hole & (opacity > 0.12)).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
+    if len(stats) < 2:
+        return None
+    label = 1 + np.argmax(stats[1:, -1])
+    x, y, w, h, count = stats[label]
+    if min(w, h) < 8 or not 0.78 < w/h < 1.28 or not 0.22 < count/(w*h) < 0.52:
+        return None
+    shape = (labels[y:y+h, x:x+w] == label)
+    # Four pointed tips, narrow diagonals, and a wide center distinguish the
+    # sparkle from bright scene objects. Keep the tested fallback for other marks.
+    rows = shape.mean(axis=1)
+    cols = shape.mean(axis=0)
+    for widths in (rows, cols):
+        n = len(widths)
+        if widths[n//2] < .68 or max(widths[n//6], widths[-1-n//6]) > .44:
+            return None
+    interior = cv2.erode((labels == label).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    if not interior.any():
+        return None
+    level = np.median(opacity[interior])
+    if not .15 < level < .62 or np.percentile(abs(opacity[interior]-level), 90) > .065:
+        return None
+    residual = pixels - (background + direction * opacity[:, :, None])
+    if np.percentile(abs(residual[interior]), 90) > 7:
+        return None
+    support = cv2.dilate((labels == label).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+    return np.where(support, np.clip(opacity, 0, level + .025), 0)
+
+
+def learn_sparkle(stream, rect, area, cancelled):
+    if area[2] * area[3] > 512**2:
+        return None
+    geometry = PatchRepair(rect, area)
+    candidates = []
+    with av.open(VideoPipe(stream), format="nut") as source:
+        for frame in source.decode(video=0):
+            if cancelled.is_set():
+                return None
+            candidate = sparkle_candidate(frame_pixels(frame), geometry)
+            if candidate is not None and len(candidates) < 7:
+                candidates.append(candidate)
+    if len(candidates) < 3:
+        return None
+    opacity = np.median(np.stack(candidates), axis=0)
+    mask = opacity > .12
+    if not mask.any() or any(np.count_nonzero(mask ^ (c > .12)) > .15 * mask.sum()
+                             for c in candidates):
+        return None
+    plateau = np.median(opacity[cv2.erode(mask.astype(np.uint8), np.ones((3,3), np.uint8)) > 0])
+    if not np.isfinite(plateau):
+        return None
+    # Uniform interior and a measured anti-aliased edge keep background detail
+    # from the calibration frames out of the restored video.
+    opacity = np.where(opacity >= .87 * plateau, plateau, opacity)
+    opacity = np.where(opacity < .012, 0, opacity).astype(np.float32)
+    support = cv2.dilate((opacity > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    return SparkleProfile(opacity, support, geometry)
+
+
+def write_patch(stream, target, rect, area, cancelled, progress, profile=None):
     """Encode the repaired patch with the decoder's original timestamps."""
     cv2.setNumThreads(1)
     with av.open(VideoPipe(stream), format="nut") as source, av.open(str(target), "w", format="nut") as out:
@@ -148,15 +260,13 @@ def write_patch(stream, target, rect, area, cancelled, progress):
         patch.pix_fmt = "yuva444p"
         patch.time_base = patch.codec_context.time_base = video.time_base
         patch.codec_context.thread_count = 1
-        repair = PatchRepair(rect, area)
+        repair = profile if profile is not None else PatchRepair(rect, area)
         next_update = 0
         count = 0
         for frame in source.decode(video):
             if cancelled.is_set():
                 return
-            planes = [np.frombuffer(plane, np.uint8).reshape(frame.height, plane.line_size)[:, :frame.width]
-                      for plane in frame.planes]
-            pixels = repair.apply(np.stack(planes, axis=2))
+            pixels = repair.apply(frame_pixels(frame))
             repaired = av.VideoFrame(frame.width, frame.height, "yuva444p")
             for index, plane in enumerate(repaired.planes):
                 rows = np.zeros((frame.height, plane.line_size), dtype=np.uint8)

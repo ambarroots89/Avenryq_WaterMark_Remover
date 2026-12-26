@@ -57,6 +57,13 @@ def command(ffmpeg, source, target, patch, area, crf, low, start=None, offset=0)
             '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', str(target)]
 
 
+def calibration_command(ffmpeg, source, area, low):
+    args = patch_command(ffmpeg, source, area, low, 0)
+    vf = args.index('-vf') + 1
+    args[vf] = "select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.25)," + args[vf]
+    return args
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -200,7 +207,7 @@ class App:
         if not self.source or not self.rect:
             messagebox.showinfo('Select an area', 'Choose a video and draw a box first.'); return
         try:
-            from repair import patch_start, region, write_patch
+            from repair import learn_sparkle, patch_start, region, write_patch
             area = region(self.rect, self.size)
             if any(dimension % 2 for dimension in self.size):
                 raise ValueError('MP4 export requires even video dimensions.')
@@ -255,10 +262,20 @@ class App:
                                     self.proc = None
 
                         def patch_progress(seconds):
-                            self.events.put(('progress', f'Step 1 of 2: repaired {seconds:.1f} seconds of video'))
+                            method = 'Sparkle correction' if profile is not None else 'Background repair'
+                            self.events.put(('progress', f'Step 1 of 2: {method}, {seconds:.1f} seconds'))
 
+                        profile = None
+                        if area[2] * area[3] <= 512**2:
+                            def calibrate(stream):
+                                nonlocal profile
+                                profile = learn_sparkle(stream, rect, area, self.cancelled)
+                            run(calibration_command(self.ffmpeg, source, area, low), calibrate,
+                                'Could not inspect the watermark')
+                        if self.cancelled.is_set():
+                            return
                         run(patch_command(self.ffmpeg, source, area, low, start),
-                            lambda stream: write_patch(stream, patch, rect, area, self.cancelled, patch_progress),
+                            lambda stream: write_patch(stream, patch, rect, area, self.cancelled, patch_progress, profile),
                             'Could not prepare the repair')
                         if self.cancelled.is_set():
                             return
