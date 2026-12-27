@@ -155,28 +155,167 @@ def frame_pixels(frame):
 
 
 class SparkleProfile:
-    """Estimate the opacity of a fixed white sparkle on a smooth background."""
-    def __init__(self, opacity, support, geometry):
-        self.support = support
-        self.geometry = geometry
-        # Chroma has lower spatial resolution in most source videos.
-        chroma = cv2.GaussianBlur(opacity, (5, 5), 1)
-        self.opacity = np.stack((opacity, chroma, chroma), axis=2)
-        self.white = np.array([235, 128, 128], np.float32)
+    """Reconstruct the mark from pairs of clean pixels around its boundary."""
+    def __init__(self, mark, opacity=None):
+        contours, _ = cv2.findContours(mark.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        hull = np.zeros_like(mark, dtype=np.uint8)
+        cv2.fillConvexPoly(hull, cv2.convexHull(max(contours, key=cv2.contourArea)), 1)
+        # Include the faint halo and chroma bleed beyond the detected tips.
+        distance = cv2.distanceTransform(1 - hull, cv2.DIST_L2, 5)
+        weight = np.clip((9 - distance) / 5, 0, 1)
+        self.alpha = np.rint(255 * weight**2 * (3 - 2*weight)).astype(np.uint8)
+        self.support = self.alpha > 0
+        self.y, self.x = np.nonzero(self.support)
+        self.ring_y, self.ring_x = np.nonzero((distance >= 11) & (distance <= 18))
+        interior = cv2.erode(mark.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        self.opacity = float(np.median(opacity[interior])) if opacity is not None and interior.any() else None
+        if self.opacity is not None:
+            # Gradients within the constant-opacity interior carry real scene
+            # detail. Ignore the entire transition where the logo outline lies.
+            self.interior = interior
+            self.trusted = interior | (cv2.dilate(mark.astype(np.uint8), np.ones((13,13), np.uint8)) == 0)
+            rows, cols = mark.shape
+            self.laplacian = (4 - 2*np.cos(np.pi*np.arange(1, rows-1)[:, None]/(rows-1))
+                                - 2*np.cos(np.pi*np.arange(1, cols-1)[None, :]/(cols-1)))[:, :, None]
+        self.pairs = []
+        for angle in np.linspace(0, np.pi, 12, endpoint=False):
+            dx, dy = np.cos(angle), np.sin(angle)
+            left, dl = self.find_samples(-dx, -dy)
+            right, dr = self.find_samples(dx, dy)
+            span = np.maximum(dl + dr, 1)
+            valid = (dl > 0) & (dr > 0)
+            self.pairs.append((left, right, (dl / span)[:, None], valid / span))
+
+    def find_samples(self, dx, dy):
+        height, width = self.support.shape
+        indices = np.zeros(len(self.x), np.int32)
+        distances = np.zeros(len(self.x), np.float32)
+        active = np.arange(len(self.x))
+        for step in range(1, int(np.hypot(width, height)) + 2):
+            px = self.x[active] + round(step * dx)
+            py = self.y[active] + round(step * dy)
+            inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+            active, px, py = active[inside], px[inside], py[inside]
+            clean = ~self.support[py, px]
+            indices[active[clean]] = py[clean] * width + px[clean]
+            distances[active[clean]] = step
+            active = active[~clean]
+            if not active.size:
+                break
+        return indices, distances
+
+    def extend_edge(self, pixels, values):
+        # If the surrounding band shows a straight edge, its color is primarily
+        # a function of distance across that edge. Check the fit on the band
+        # before extending its brightness/color profile through the hole.
+        ry, rx = self.ring_y, self.ring_x
+        if len(rx) < 48:
+            return values
+        samples = pixels[ry, rx]
+        if np.ptp(np.percentile(samples[:, 0], [10, 90])) < 18:
+            return values
+        luma = pixels[:, :, 0]
+        gradients = np.stack([cv2.Sobel(luma, cv2.CV_32F, x, y)[ry, rx]
+                              for x, y in ((1, 0), (0, 1))], axis=1)
+        energy, axes = np.linalg.eigh(gradients.T @ gradients)
+        if energy[1] <= 1 or energy[0] > .08 * energy[1]:
+            return values
+        nx, ny = axes[:, 1]
+        # Pixel stair-steps bias local normals on shallow diagonals. The
+        # positions where the line enters and exits the band give its slope.
+        intensity = np.sum(gradients**2, axis=1)
+        strong = intensity > .22 * intensity.max()
+        if np.count_nonzero(strong) >= 8:
+            points = np.stack((rx[strong], ry[strong]), axis=1)
+            scatter = np.cov(points, rowvar=False, aweights=intensity[strong])
+            spread, directions = np.linalg.eigh(scatter)
+            normal = directions[:, 0]
+            if spread[0] < .015 * spread[1] and abs(normal @ axes[:, 1]) > .96:
+                nx, ny = normal
+        coord = nx * rx + ny * ry
+        bins = np.rint(coord - coord.min()).astype(int)
+        counts = np.bincount(bins)
+        known = counts > 0
+        if known.sum() < 6:
+            return values
+        centers = np.flatnonzero(known)
+        colors = np.stack([np.bincount(bins, channel)[known] / counts[known]
+                           for channel in samples.T], axis=1)
+        fitted = np.stack([np.interp(coord - coord.min(), centers, c) for c in colors.T], axis=1)
+        error = np.percentile(np.max(abs(fitted - samples), axis=1), 90)
+        weight = np.clip((8 - error) / 5, 0, 1)
+        if weight > 0:
+            dest = nx * self.x + ny * self.y - coord.min()
+            extension = np.stack([np.interp(dest, centers, c) for c in colors.T], axis=1)
+            values += weight * (extension - values)
+        return values
+
+    @staticmethod
+    def sine_transform(array, axis):
+        length = array.shape[axis]
+        coeffs = np.fft.rfft(array, n=2*(length+1), axis=axis)
+        indices = np.arange(1, length+1)
+        # Input starts at index zero. Shift by one before taking its sine terms.
+        phase = np.exp(-1j * np.pi * indices/(length+1))
+        dims = [1] * array.ndim
+        dims[axis] = length
+        return -(np.take(coeffs, indices, axis=axis) * phase.reshape(dims)).imag
+
+    def recover_detail(self, pixels, values):
+        if self.opacity is None or not len(self.ring_y):
+            return values
+        contrast = np.ptp(np.percentile(pixels[self.ring_y, self.ring_x, 0], [5, 95]))
+        amount = np.clip((contrast - 12)/20, 0, 1)
+        if amount == 0:
+            return values
+        original = pixels.astype(np.float32)
+        rhs = np.zeros_like(original)
+        for axis in (0, 1):
+            first = (slice(None, -1), slice(None)) if axis == 0 else (slice(None), slice(None, -1))
+            second = (slice(1, None), slice(None)) if axis == 0 else (slice(None), slice(1, None))
+            grad = original[second] - original[first]
+            clean = (self.trusted[first] & self.trusted[second]).astype(np.float32)
+            inner = self.interior[first] & self.interior[second]
+            guide = grad.copy()
+            guide[inner] /= 1 - self.opacity
+            weights = cv2.GaussianBlur(clean, (0, 0), 4)
+            nearby = cv2.GaussianBlur(guide * clean[:, :, None], (0, 0), 4)
+            guide = np.where(clean[:, :, None] > 0, guide, nearby/np.maximum(weights[:, :, None], 1e-6))
+            correction = guide - grad
+            rhs[first] -= correction
+            rhs[second] += correction
+        # Integrate the reconstructed gradients with the original crop boundary
+        # fixed. This removes a constant brightness error inside the sparkle.
+        interior = rhs[1:-1, 1:-1]
+        forward = self.sine_transform(self.sine_transform(interior, 0), 1)
+        solution = self.sine_transform(self.sine_transform(forward/self.laplacian, 1), 0)
+        rows, cols = original.shape[:2]
+        original[1:-1, 1:-1] += solution * (4/((rows-1)*(cols-1)))
+        return values + amount * (original[self.y, self.x] - values)
 
     def apply(self, pixels):
-        restored = (pixels - self.white * self.opacity) / (1 - self.opacity)
-        # Video compression can leave a fine outline after reversing the blend.
-        # On flat backgrounds use the clean surround to suppress that outline.
-        # Keep local edges when the recovered image disagrees with the fit.
-        smooth = self.geometry.smooth_fill(pixels)
-        if smooth is not None:
-            difference = np.max(np.abs(restored - smooth), axis=2)
-            agreement = np.clip((20 - cv2.GaussianBlur(difference, (7, 7), 0)) / 12, 0, 1)
-            restored += (smooth - restored) * agreement[:, :, None]
+        # Only use clean donors. Directions whose endpoints agree are likelier
+        # to follow a real background edge than directions crossing that edge.
+        flat = pixels.reshape(-1, 3)
+        acc = np.zeros((len(self.x), 3), np.float32)
+        total = np.zeros((len(self.x), 1), np.float32)
+        for left, right, fraction, proximity in self.pairs:
+            first = flat[left].astype(np.float32)
+            delta = flat[right].astype(np.float32) - first
+            contrast = np.max(np.abs(delta), axis=1)
+            weight = (proximity / (1 + (contrast/7)**2)**2)[:, None]
+            acc += weight * (first + fraction * delta)
+            total += weight
+        missing = total[:, 0] == 0
+        values = acc / np.maximum(total, 1e-20)
+        if missing.any():
+            edge_fill = cv2.inpaint(pixels, self.support.astype(np.uint8), 4, cv2.INPAINT_NS)
+            values[missing] = edge_fill[self.y[missing], self.x[missing]]
+        values = self.recover_detail(pixels, values)
+        values = self.extend_edge(pixels, values)
         output = np.zeros((*pixels.shape[:2], 4), np.uint8)
-        output[self.support, :3] = np.clip(np.rint(restored[self.support]), 0, 255)
-        output[self.support, 3] = 255
+        output[self.y, self.x, :3] = np.clip(np.rint(values), 0, 255).astype(np.uint8)
+        output[:, :, 3] = self.alpha
         return output
 
 
@@ -239,15 +378,7 @@ def learn_sparkle(stream, rect, area, cancelled):
     if not mask.any() or any(np.count_nonzero(mask ^ (c > .12)) > .15 * mask.sum()
                              for c in candidates):
         return None
-    plateau = np.median(opacity[cv2.erode(mask.astype(np.uint8), np.ones((3,3), np.uint8)) > 0])
-    if not np.isfinite(plateau):
-        return None
-    # Uniform interior and a measured anti-aliased edge keep background detail
-    # from the calibration frames out of the restored video.
-    opacity = np.where(opacity >= .87 * plateau, plateau, opacity)
-    opacity = np.where(opacity < .012, 0, opacity).astype(np.float32)
-    support = cv2.dilate((opacity > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    return SparkleProfile(opacity, support, geometry)
+    return SparkleProfile(mask, opacity)
 
 
 def write_patch(stream, target, rect, area, cancelled, progress, profile=None):

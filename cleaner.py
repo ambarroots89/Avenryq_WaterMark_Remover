@@ -109,6 +109,9 @@ class App:
         self.testbtn = ttk.Button(testbar, text='Export 3-second test', command=lambda: self.export(test=True))
         self.testbtn.pack(side='left')
         ttk.Label(testbar, text='Starts at the preview time.').pack(side='left', padx=6)
+        self.classic = tk.BooleanVar(value=False)
+        self.classicbtn = ttk.Checkbutton(testbar, text='Use older box fill', variable=self.classic)
+        self.classicbtn.pack(side='left', padx=8)
         ttk.Label(outer, text='Maximum quality creates larger files. Re-encoding is not lossless.').pack(anchor='w')
         self.status = tk.StringVar(value='Choose a video and drag a box around the watermark.')
         ttk.Label(outer, textvariable=self.status, wraplength=850).pack(anchor='w')
@@ -123,7 +126,7 @@ class App:
 
     def setbusy(self, value):
         self.busy = value
-        for b in (self.openbtn, self.previewbtn, self.exportbtn, self.testbtn, self.entry):
+        for b in (self.openbtn, self.previewbtn, self.exportbtn, self.testbtn, self.entry, self.classicbtn):
             b.configure(state='disabled' if value else 'normal')
         self.qualitybox.configure(state='disabled' if value else 'readonly')
 
@@ -229,6 +232,7 @@ class App:
             return
         source, rect = self.source, self.rect
         low = self.low.get()
+        classic = self.classic.get()
         crf = 10 if self.quality.get().startswith('Maximum') else 16
         self.setbusy(True)
         self.cancelled.clear()
@@ -266,7 +270,7 @@ class App:
                             self.events.put(('progress', f'Step 1 of 2: {method}, {seconds:.1f} seconds'))
 
                         profile = None
-                        if area[2] * area[3] <= 512**2:
+                        if not classic and area[2] * area[3] <= 512**2:
                             def calibrate(stream):
                                 nonlocal profile
                                 profile = learn_sparkle(stream, rect, area, self.cancelled)
