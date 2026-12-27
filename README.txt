@@ -1,8 +1,10 @@
 WATERMARK REMOVER
 
-For a normal install, download this repository ZIP and extract it. Double-click Start-Watermark-Remover.bat. The first run downloads the current Windows app and installs it under your local AppData folder. Later launches check GitHub for a newer release, install it, and then open the app.
+Download WatermarkRemover-Setup.zip from the latest GitHub release. Extract it and double-click Start-Watermark-Remover.bat. Leave the window open while it downloads and installs the Windows app. The installer creates a Watermark Remover desktop shortcut.
 
-To publish an app update, push changes to the main branch. GitHub Actions builds the Windows app and publishes the newest release. Existing installs receive that release the next time Start-Watermark-Remover.bat runs.
+Open the app from that desktop shortcut. It checks for updates when you start it while online and can open the installed version offline. If you previously downloaded the source ZIP or opened the EXE directly, run the setup once to switch to the shortcut.
+
+To publish an app update, push changes to the main branch. GitHub Actions builds the Windows app and publishes a release, which installed copies pick up at their next launch.
 
 If you already have Python, Start-Windows.bat opens the source version directly.
 
